@@ -483,9 +483,9 @@ common_peg_parser common_chat_peg_builder::standard_constructed_tools(
     std::string func_opener      = get_marker("function_opener", "<function=");
     std::string func_name_suffix = get_marker("function_name_suffix", ">");
     std::string func_closer      = get_marker("function_closer", "</function>");
-    std::string param_key_prefix = get_marker("parameter_key_prefix", "<param=");
+    std::string param_key_prefix = get_marker("parameter_key_prefix", "<parameter=");
     std::string param_key_suffix = get_marker("parameter_key_suffix", ">");
-    std::string param_closer     = get_marker("parameter_closer", "</param>");
+    std::string param_closer     = get_marker("parameter_closer", "</parameter>");
 
     // Build tool choices for tagged format
     auto tool_choices = choice();
