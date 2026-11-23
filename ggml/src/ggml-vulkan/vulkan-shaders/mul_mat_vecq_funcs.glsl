@@ -470,6 +470,75 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
 }
 #endif
 
+#if defined(DATA_A_IQ3_S)
+// 2-byte loads for IQ3_S blocks (110 bytes)
+FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
+    const uint ib_k = ib_a / 8;
+    const uint ib32 = ib_a % 8;
+
+    // high grid-index bits of this 32-value sub-block, two per pair of grid entries
+    const uint qh = uint(data_a_packed16[ib_k].qh[ib32 / 2]) >> ((ib32 & 1) * 8);
+
+    int32_t q_sum = 0;
+    [[unroll]] for (uint l = 0; l < 4; ++l) {
+        const uint qs    = uint(data_a_packed16[ib_k].qs[ib32 * 4 + l]);
+        const uint signs = uint(data_a_packed16[ib_k].signs[ib32 * 2 + l / 2]) >> ((l & 1) * 8);
+
+        // each grid entry holds 4 values of 1..15, one per byte
+        const uint g0 = iq3s_grid[( qs       & 0xFF) | (((qh >> (2 * l    )) & 1) << 8)];
+        const uint g1 = iq3s_grid[((qs >> 8) & 0xFF) | (((qh >> (2 * l + 1)) & 1) << 8)];
+
+        // move sign bit j to bit 0 of byte j, then negate those bytes as (v ^ 0xFF) + 1
+        // (values are 1..15, so the +1 never carries into the next byte)
+        const uint s0 = (( signs       & 0xF) * 0x00204081u) & 0x01010101u;
+        const uint s1 = (((signs >> 4) & 0xF) * 0x00204081u) & 0x01010101u;
+
+        q_sum += dotPacked4x8EXT(int32_t((g0 ^ (s0 * 0xFFu)) + s0), cache_b_qs[2 * l    ]);
+        q_sum += dotPacked4x8EXT(int32_t((g1 ^ (s1 * 0xFFu)) + s1), cache_b_qs[2 * l + 1]);
+    }
+
+    const uint scale = (uint(data_a_packed16[ib_k].scales[ib32 / 4]) >> ((ib32 & 3) * 4)) & 0xF;
+    const float d = float(data_a_packed16[ib_k].d) * float(1 + 2 * scale);
+
+    return FLOAT_TYPE(float(cache_b_ds.x) * d * float(q_sum));
+}
+#endif
+
+#if defined(DATA_A_IQ3_XXS)
+// 2-byte loads for IQ3_XXS blocks (98 bytes)
+FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
+    const uint ib_k = ib_a / 8;
+    const uint ib32 = ib_a % 8;
+
+    // after the 64 grid-index bytes: one u32 per 32 values, 4 x 7-bit sign indices + a 4-bit scale
+    const uint sas = uint(data_a_packed16[ib_k].qs[32 + 2 * ib32]) | (uint(data_a_packed16[ib_k].qs[33 + 2 * ib32]) << 16);
+
+    int32_t q_sum = 0;
+    [[unroll]] for (uint l = 0; l < 4; ++l) {
+        const uint qs = uint(data_a_packed16[ib_k].qs[ib32 * 4 + l]);
+
+        // 7 stored sign bits, the 8th makes the count even
+        const uint s7    = (sas >> (7 * l)) & 127;
+        const uint signs = s7 | ((uint(bitCount(s7)) & 1) << 7);
+
+        // each grid entry holds 4 values of 4..62, one per byte
+        const uint g0 = iq3xxs_grid[qs & 0xFF];
+        const uint g1 = iq3xxs_grid[qs >> 8];
+
+        // move sign bit j to bit 0 of byte j, then negate those bytes as (v ^ 0xFF) + 1 (no carry: values >= 1)
+        const uint s0 = (( signs       & 0xF) * 0x00204081u) & 0x01010101u;
+        const uint s1 = (((signs >> 4) & 0xF) * 0x00204081u) & 0x01010101u;
+
+        q_sum += dotPacked4x8EXT(int32_t((g0 ^ (s0 * 0xFFu)) + s0), cache_b_qs[2 * l    ]);
+        q_sum += dotPacked4x8EXT(int32_t((g1 ^ (s1 * 0xFFu)) + s1), cache_b_qs[2 * l + 1]);
+    }
+
+    const float d = float(data_a_packed16[ib_k].d) * (0.5f + float(sas >> 28)) * 0.5f;
+
+    return FLOAT_TYPE(float(cache_b_ds.x) * d * float(q_sum));
+}
+#endif
+
 #if defined(DATA_A_IQ1_S)
 void repack8(uint ib, uint iqs, out i32vec4 out0, out i32vec4 out1) {
     const uint ib32 = iqs / 32;
