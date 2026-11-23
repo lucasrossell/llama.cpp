@@ -657,14 +657,29 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     cur = build_norm(cur, head_norm_w, nullptr, LLM_NORM_RMS, -1);
 
     cb(cur, "h_nextn", -1);
-    res->t_h_nextn = cur;
 
     cur = ggml_get_rows(ctx0, cur, inp_out_ids);
     cb(cur, "mtp_shared_head_norm", -1);
 
+    // the masked nextn extraction copies the first n_outputs rows, so export the output rows only
+    // (exporting before the crop returns a non-output row when a batch mixes output and non-output tokens)
+    res->t_h_nextn = cur;
+
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
     GGML_ASSERT(head_w && "QWEN35 MTP: missing LM head (nextn.shared_head_head or model.output)");
-    cur = build_lora_mm(head_w, cur);
+    // LLAMA_MTP_VOCAB=N: draft only from the first N token ids (BPE merge order ~ frequency).
+    // The tail is padded with a huge negative logit so shapes (and the target-side verify) are unchanged.
+    static const int64_t mtp_vocab = getenv("LLAMA_MTP_VOCAB") ? atoll(getenv("LLAMA_MTP_VOCAB")) : 0;
+    if (mtp_vocab > 0 && mtp_vocab < head_w->ne[1]) {
+        const int64_t nv = head_w->ne[1];
+        ggml_tensor * hw = ggml_view_2d(ctx0, head_w, head_w->ne[0], mtp_vocab, head_w->nb[1], 0);
+        cur = build_lora_mm(hw, cur);
+        ggml_tensor * tail = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, nv - mtp_vocab, cur->ne[1]);
+        tail = ggml_fill(ctx0, tail, -1e30f);
+        cur = ggml_concat(ctx0, cur, tail, 0);
+    } else {
+        cur = build_lora_mm(head_w, cur);
+    }
     cb(cur, "result_output", -1);
 
     res->t_logits = cur;
