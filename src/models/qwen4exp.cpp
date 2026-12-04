@@ -673,7 +673,19 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    // LLAMA_MTP_VOCAB=N: draft only from the first N token ids (BPE merge order ~ frequency), as in qwen35.cpp.
+    // The tail is padded with a huge negative logit so shapes (and the target-side verify) are unchanged.
+    static const int64_t mtp_vocab = getenv("LLAMA_MTP_VOCAB") ? atoll(getenv("LLAMA_MTP_VOCAB")) : 0;
+    if (mtp_vocab > 0 && mtp_vocab < model.output->ne[1]) {
+        const int64_t nv = model.output->ne[1];
+        ggml_tensor * hw = ggml_view_2d(ctx0, model.output, model.output->ne[0], mtp_vocab, model.output->nb[1], 0);
+        cur = build_lora_mm(hw, cur);
+        ggml_tensor * tail = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, nv - mtp_vocab, cur->ne[1]);
+        tail = ggml_fill(ctx0, tail, -1e30f);
+        cur = ggml_concat(ctx0, cur, tail, 0);
+    } else {
+        cur = build_lora_mm(model.output, cur);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
