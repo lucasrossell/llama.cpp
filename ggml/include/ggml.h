@@ -414,6 +414,7 @@ extern "C" {
         GGML_OP_DSV4_HC_COMB,
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
+        GGML_OP_HC_MIX,
         GGML_OP_TOP_K_MASK,
 
         GGML_OP_UNARY,
@@ -2561,6 +2562,35 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * x,
             struct ggml_tensor  * gate,
+            float                 scale);
+
+    // Hyper-connection mix (qwen4exp), fused for small batches, as two ops.
+    // x [n_embd, hc, n_tokens] f32, gamma: hc*n_embd f32 (the norm weight, already 1 + w)
+    //   xn[:, s, t] = rms_norm(x[:, s, t]) * gamma[s*n_embd:(s+1)*n_embd]
+    //
+    // down: w [hc*n_embd, n_out] -> [n_out + hc, n_tokens]
+    //   v[r, t] = scale*dot(w[:, r], xn[:, :, t]); rows r < n_out - n_inject get silu(v), the last
+    //   n_inject rows are v as is; then the hc per-stream 1/rms values of x
+    //
+    GGML_API struct ggml_tensor * ggml_hc_mix_down(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * gamma,
+            struct ggml_tensor  * w,
+            float                 eps,
+            float                 scale,
+            int                   n_inject);
+
+    // up: w [n_lo, hc*n_embd], d = the down result -> [n_embd, n_tokens]
+    //   gate[s*n_embd + e, t] = dot(w[:, s*n_embd + e], d[0:n_lo, t])
+    //   result[e, t] = scale*sum_s xn[e, s, t]*sigmoid(gate[s*n_embd + e, t])
+    //
+    GGML_API struct ggml_tensor * ggml_hc_mix_up(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * gamma,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * d,
             float                 scale);
 
     // hc_post: x [n_embd, n_tokens], residual [n_embd, hc, n_tokens],

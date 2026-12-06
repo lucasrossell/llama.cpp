@@ -370,6 +370,23 @@ llama_model_qwen4exp::graph::build_hc_mix(
     const int64_t hc_dim = hc * n_embd;
     const int64_t nt     = x->ne[2];
 
+    // decode and speculative verify: the whole mix as two fused kernels (GGML_OP_HC_MIX), where the
+    // backend has them (the probe in llama_context turns this off otherwise). Q8_0 weights only: the
+    // MTP block's Q4_K copies keep the generic path.
+    if (cparams.fused_hc_mix && il >= 0 && w_down_inject && nt <= 8 &&
+            w_down_inject->type == GGML_TYPE_Q8_0 && w_up->type == GGML_TYPE_Q8_0) {
+        const int64_t n_lo = w_down_inject->ne[1] - hc;
+        ggml_tensor * d = ggml_hc_mix_down(ctx0, x, w_norm, w_down_inject, hparams.f_norm_rms_eps, 1.0f / (float) hc, (int) hc);
+        cb(d, "hc_mix_down", il);
+        ggml_tensor * mixed = ggml_hc_mix_up(ctx0, x, w_norm, w_up, d, 1.0f / (float) hc);
+        res->add_fused_node({LLM_FUSED_OP_HC_MIX, d, il});
+        res->add_fused_node({LLM_FUSED_OP_HC_MIX, mixed, il});
+        cb(mixed, "hc_mixed", il);
+        ggml_tensor * inject = ggml_view_2d(ctx0, d, hc, nt, d->nb[1], ggml_row_size(d->type, n_lo));
+        cb(inject, "hc_inject", il);
+        return { mixed, inject };
+    }
+
     // grouped RMSNorm: reduce over one stream, then scale all streams with the [n_embd, hc] gamma
     // the converter folded each gamma to (1 + w)
     ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), w_norm);

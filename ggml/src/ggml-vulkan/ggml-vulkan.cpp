@@ -4341,6 +4341,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_f32,        "dsv4_hc_pre_f32",        dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 0 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_gated_f32,  "dsv4_hc_pre_gated_f32",  dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 1 }, 1);
+    // fused hyper-connection mix (GGML_OP_HC_MIX): subgroup reductions, whole subgroups of >= 32 lanes
+    if (device->subgroup_arithmetic && device->subgroup_clustered && device->subgroup_require_full_support && device->subgroup_size >= 32) {
+        ggml_vk_create_pipeline(device, device->pipeline_hc_mix_down_q8_0, "hc_mix_down_q8_0", hc_mix_down_q8_0_len, hc_mix_down_q8_0_data, "main", 4, sizeof(vk_op_hc_mix_down_push_constants), {4, 1, 1}, { 256, 4 }, 1, true, true);
+        ggml_vk_create_pipeline(device, device->pipeline_hc_mix_up_q8_0,   "hc_mix_up_q8_0",   hc_mix_up_q8_0_len,   hc_mix_up_q8_0_data,   "main", 5, sizeof(vk_op_hc_mix_up_push_constants),   {8, 1, 1}, { 256 },    1, true, true);
+    }
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_f32,       "dsv4_hc_post_f32",       dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 1 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_nocomb_f32,"dsv4_hc_post_nocomb_f32",dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 0 }, 1);
 
@@ -8556,6 +8561,59 @@ void ggml_vk_dsv4_hc_pre(ggml_backend_vk_context * ctx, vk_context& subctx, cons
     init_pushconst_tensor_offsets(ctx, pc, x, weights, nullptr, nullptr, dst);
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, w_buf, d_buf }, pc, { n_embd, n_tokens, 1 });
+}
+
+static void ggml_vk_hc_mix(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    const int mode = ggml_get_op_params_i32(dst, 0);
+    const ggml_tensor * x = dst->src[0];
+    const ggml_tensor * g = dst->src[1];
+    const ggml_tensor * w = dst->src[2];
+
+    const uint32_t n_embd   = (uint32_t) x->ne[0];
+    const uint32_t n_tokens = (uint32_t) x->ne[2];
+
+    auto off4 = [&](const ggml_tensor * t) { return (uint32_t) (get_misalign_bytes(ctx, t) / sizeof(float)); };
+    const uint32_t w_off = (uint32_t) (get_misalign_bytes(ctx, w) / 2);
+
+    const vk_subbuffer x_buf = ggml_vk_tensor_subbuffer(ctx, x,   true);
+    const vk_subbuffer g_buf = ggml_vk_tensor_subbuffer(ctx, g,   true);
+    const vk_subbuffer w_buf = ggml_vk_tensor_subbuffer(ctx, w,   true);
+    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
+
+    if (mode == 0) {
+        vk_pipeline pipeline = ctx->device->pipeline_hc_mix_down_q8_0;
+        GGML_ASSERT(pipeline != nullptr);
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+        const uint32_t n_out    = (uint32_t) w->ne[1];
+        const uint32_t n_inject = (uint32_t) ggml_get_op_params_i32(dst, 3);
+        vk_op_hc_mix_down_push_constants pc = {
+            n_embd, n_tokens, n_out, n_out - n_inject,
+            (uint32_t) (x->nb[1] / sizeof(float)), (uint32_t) (x->nb[2] / sizeof(float)),
+            (uint32_t) (w->nb[1] / 2),
+            (uint32_t) (dst->nb[1] / sizeof(float)),
+            off4(x), off4(g), w_off, off4(dst),
+            ggml_get_op_params_f32(dst, 1), ggml_get_op_params_f32(dst, 2),
+        };
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, g_buf, w_buf, d_buf }, pc, { n_out, 1, 1 });
+    } else {
+        vk_pipeline pipeline = ctx->device->pipeline_hc_mix_up_q8_0;
+        GGML_ASSERT(pipeline != nullptr);
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+        const ggml_tensor * d = dst->src[3];
+        const vk_subbuffer i_buf = ggml_vk_tensor_subbuffer(ctx, d, true);
+        vk_op_hc_mix_up_push_constants pc = {
+            n_embd, n_tokens, (uint32_t) w->ne[0], (uint32_t) (d->ne[0] - x->ne[1]),
+            (uint32_t) (x->nb[1] / sizeof(float)), (uint32_t) (x->nb[2] / sizeof(float)),
+            (uint32_t) (w->nb[1] / 2),
+            (uint32_t) (d->nb[1] / sizeof(float)),
+            (uint32_t) (dst->nb[1] / sizeof(float)),
+            off4(x), off4(g), w_off, off4(d), off4(dst),
+            ggml_get_op_params_f32(dst, 2),
+        };
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, g_buf, w_buf, i_buf, d_buf }, pc, { n_embd, 1, 1 });
+    }
 }
 
 void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * x, const ggml_tensor * residual, const ggml_tensor * post, const ggml_tensor * comb, ggml_tensor * dst, const ggml_tensor * gate_scale_in) {
@@ -14757,6 +14815,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         ggml_vk_dsv4_hc_pre(ctx, compute_ctx, src0, src1, node);
 
         break;
+    case GGML_OP_HC_MIX:
+        ggml_vk_hc_mix(ctx, compute_ctx, node);
+
+        break;
     case GGML_OP_DSV4_HC_POST:
         ggml_vk_dsv4_hc_post(ctx, compute_ctx, src0, src1, src2, src3, node);
 
@@ -18386,6 +18448,24 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(op->src[0]);
                 }
                 return false;
+            }
+        case GGML_OP_HC_MIX:
+            {
+                // the kernels hardcode hc = 4, one q8_0 block per invocation over the hc*n_embd = 8192 row
+                // (down) and one 32-lane cluster of 4 rows x 8 blocks per output (up, n_lo = 256)
+                const int mode = ggml_get_op_params_i32(op, 0);
+                const ggml_tensor * x = op->src[0];
+                const ggml_tensor * w = op->src[2];
+                const vk_pipeline & p = mode == 0 ? device->pipeline_hc_mix_down_q8_0 : device->pipeline_hc_mix_up_q8_0;
+                if (!p || op->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_F32 ||
+                        w->type != GGML_TYPE_Q8_0 || x->nb[0] != sizeof(float) || w->nb[1] % 2 != 0 ||
+                        x->ne[1] != 4 || x->ne[0] % 32 != 0 || x->ne[0]*x->ne[1] != 256*32) {
+                    return false;
+                }
+                if (mode == 0) {
+                    return ((x->ne[0] / 32) % device->subgroup_size) == 0 && w->ne[1] <= 1024;
+                }
+                return w->ne[0] == 256 && op->src[3]->type == GGML_TYPE_F32 && op->src[3]->nb[0] == sizeof(float);
             }
         case GGML_OP_DSV4_HC_COMB:
         case GGML_OP_DSV4_HC_PRE:

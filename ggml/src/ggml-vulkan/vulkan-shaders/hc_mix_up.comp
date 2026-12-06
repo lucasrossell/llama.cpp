@@ -1,0 +1,115 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+// Second half of a hyper-connection mix (GGML_OP_HC_MIX, mode 1) for small batches.
+//
+//   d [n_out + hc, T]: lo = d[0:n_lo] (already silu'd), rinv = d[n_out:n_out+hc] (from mode 0)
+//   gate[s*n_embd + e, t] = dot(w[:, s*n_embd + e], lo[:, t])          w [n_lo, hc*n_embd] q8_0
+//   dst[e, t] = scale * sum_s x[e, s, t] * rinv[s, t] * gamma[s*n_embd + e] * sigmoid(gate[s*n_embd + e, t])
+//
+// One 32-lane cluster per output element e: hc rows of BPR q8_0 blocks, one block per lane.
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 256;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_embd;
+    uint n_tokens;
+    uint n_lo;
+    uint n_out;
+
+    uint nbx1; uint nbx2;   // x stream and token strides, in floats
+    uint nbw1;              // weight row stride, in 16-bit words
+    uint nbd1;              // d token stride, in floats
+    uint nbo1;              // dst token stride, in floats
+
+    uint x_offset;
+    uint g_offset;
+    uint w_offset;          // in 16-bit words
+    uint d_offset;
+    uint o_offset;
+
+    float scale;
+};
+
+layout(binding = 0, std430) readonly  buffer X { float    data_x[]; };
+layout(binding = 1, std430) readonly  buffer G { float    data_g[]; };
+layout(binding = 2, std430) readonly  buffer W { uint16_t data_w[]; };
+layout(binding = 3, std430) readonly  buffer D { float    data_d[]; };
+layout(binding = 4, std430) writeonly buffer O { float    data_o[]; };
+
+const uint TMAX   = 4;    // tokens per pass
+const uint HC     = 4;
+const uint BPR    = 8;    // q8_0 blocks per weight row (n_lo = 256)
+const uint CL     = HC * BPR;
+const uint MAX_LO = BPR * 32;
+
+shared float sh_lo[TMAX * MAX_LO];
+shared float sh_rinv[TMAX * HC];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint e_raw = gl_WorkGroupID.x * (BLOCK_SIZE / CL) + tid / CL;
+    const bool valid = e_raw < n_embd;
+    const uint e   = min(e_raw, n_embd - 1);
+    const uint c   = tid % CL;
+    const uint s   = c / BPR;
+    const uint blk = c % BPR;
+
+    const uint base = w_offset + (s * n_embd + e) * nbw1 + blk * 17;
+    const float wd = float(uint16BitsToFloat16(data_w[base]));
+    int wq[16];
+    [[unroll]] for (uint k = 0; k < 16; ++k) {
+        wq[k] = int(int16_t(data_w[base + 1 + k]));
+    }
+    const float gam = data_g[g_offset + s * n_embd + e];
+
+    for (uint t0 = 0; t0 < n_tokens; t0 += TMAX) {
+        const uint tc = min(TMAX, n_tokens - t0);
+
+        for (uint i = tid; i < TMAX * MAX_LO; i += BLOCK_SIZE) {
+            const uint t = i / MAX_LO;
+            const uint k = i % MAX_LO;
+            // interleaved by block: element j of block b at j*BPR + b, so the BPR lanes of a row
+            // read consecutive words (block-major order put them all in one LDS bank)
+            sh_lo[t * MAX_LO + (k % 32) * BPR + k / 32] = t < tc ? data_d[d_offset + (t0 + t) * nbd1 + k] : 0.0f;
+        }
+        if (tid < TMAX * HC) {
+            const uint t = tid / HC;
+            sh_rinv[tid] = t < tc ? data_d[d_offset + (t0 + t) * nbd1 + n_out + tid % HC] : 0.0f;
+        }
+        barrier();
+
+        [[unroll]] for (uint t = 0; t < TMAX; ++t) {
+            float acc = 0.0f;
+            [[unroll]] for (uint k = 0; k < 16; ++k) {
+                const int v = wq[k];
+                acc = fma(float((v << 24) >> 24), sh_lo[t * MAX_LO + (2*k)     * BPR + blk], acc);
+                acc = fma(float(v >> 8),          sh_lo[t * MAX_LO + (2*k + 1) * BPR + blk], acc);
+            }
+            const float gate = subgroupClusteredAdd(acc * wd, BPR);
+
+            float contrib = 0.0f;
+            if (blk == 0 && t < tc) {
+                const float xv = data_x[x_offset + e + s * nbx1 + (t0 + t) * nbx2];
+                contrib = xv * sh_rinv[t * HC + s] * gam / (1.0f + exp(-gate));
+            }
+            const float total = subgroupClusteredAdd(contrib, CL);
+
+            if (c == 0 && t < tc && valid) {
+                data_o[o_offset + (t0 + t) * nbo1 + e] = scale * total;
+            }
+        }
+
+        barrier();
+    }
+}

@@ -1098,6 +1098,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_COMB",
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
+    "HC_MIX",
     "TOP_K_MASK",
 
     "UNARY",
@@ -1120,7 +1121,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1215,6 +1216,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_comb(mixes, scale, base)",
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
+    "hc_mix(x)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
 
     "unary(x)",
@@ -1237,7 +1239,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6784,6 +6786,79 @@ struct ggml_tensor * ggml_dsv4_hc_pre_gated(
         struct ggml_tensor  * gate,
         float                 scale) {
     return ggml_dsv4_hc_pre_impl(ctx, x, gate, scale, true);
+}
+
+// ggml_hc_mix
+
+struct ggml_tensor * ggml_hc_mix_down(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * gamma,
+        struct ggml_tensor  * w,
+        float                 eps,
+        float                 scale,
+        int                   n_inject) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(gamma->type == GGML_TYPE_F32 && ggml_is_contiguous(gamma));
+
+    const int64_t n_embd   = x->ne[0];
+    const int64_t hc       = x->ne[1];
+    const int64_t n_tokens = x->ne[2];
+
+    GGML_ASSERT(x->ne[3] == 1);
+    GGML_ASSERT(ggml_nelements(gamma) == n_embd*hc);
+    GGML_ASSERT(w->ne[0] == n_embd*hc && w->ne[2] == 1 && w->ne[3] == 1);
+    GGML_ASSERT(n_inject >= 0 && n_inject <= w->ne[1]);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w->ne[1] + hc, n_tokens);
+
+    ggml_set_op_params_i32(result, 0, 0);
+    ggml_set_op_params_f32(result, 1, eps);
+    ggml_set_op_params_f32(result, 2, scale);
+    ggml_set_op_params_i32(result, 3, n_inject);
+
+    result->op     = GGML_OP_HC_MIX;
+    result->src[0] = x;
+    result->src[1] = gamma;
+    result->src[2] = w;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_hc_mix_up(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * gamma,
+        struct ggml_tensor  * w,
+        struct ggml_tensor  * d,
+        float                 scale) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(gamma->type == GGML_TYPE_F32 && ggml_is_contiguous(gamma));
+    GGML_ASSERT(d->type == GGML_TYPE_F32);
+
+    const int64_t n_embd   = x->ne[0];
+    const int64_t hc       = x->ne[1];
+    const int64_t n_tokens = x->ne[2];
+
+    GGML_ASSERT(x->ne[3] == 1);
+    GGML_ASSERT(ggml_nelements(gamma) == n_embd*hc);
+    GGML_ASSERT(w->ne[1] == n_embd*hc && w->ne[2] == 1 && w->ne[3] == 1);
+    GGML_ASSERT(d->ne[1] == n_tokens && d->ne[0] >= w->ne[0] + hc && d->ne[2] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+
+    ggml_set_op_params_i32(result, 0, 1);
+    ggml_set_op_params_f32(result, 1, 0.0f);
+    ggml_set_op_params_f32(result, 2, scale);
+    ggml_set_op_params_i32(result, 3, 0);
+
+    result->op     = GGML_OP_HC_MIX;
+    result->src[0] = x;
+    result->src[1] = gamma;
+    result->src[2] = w;
+    result->src[3] = d;
+
+    return result;
 }
 
 // ggml_dsv4_hc_post

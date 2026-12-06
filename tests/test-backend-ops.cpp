@@ -5328,6 +5328,45 @@ struct test_dsv4_hc_comb : public test_dsv4_hc {
     }
 };
 
+// GGML_OP_HC_MIX: qwen4exp's fused small-batch hyper-connection mix (down alone, or down + up)
+struct test_hc_mix : public test_case {
+    const int64_t n_embd;
+    const int64_t n_lo;
+    const int64_t n_tokens;
+    const bool    full;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_MIX";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_embd, n_lo, n_tokens, full);
+    }
+
+    test_hc_mix(int64_t n_embd = 2048, int64_t n_lo = 256, int64_t n_tokens = 1, bool full = true)
+        : n_embd(n_embd), n_lo(n_lo), n_tokens(n_tokens), full(full) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hc = 4;
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * gamma = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd*hc);
+        ggml_set_name(gamma, "gamma");
+        ggml_tensor * w_down = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd*hc, n_lo + hc);
+        ggml_set_name(w_down, "w_down");
+
+        ggml_tensor * out = ggml_hc_mix_down(ctx, x, gamma, w_down, 1e-6f, 1.0f/hc, (int) hc);
+        if (full) {
+            ggml_tensor * w_up = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_lo, n_embd*hc);
+            ggml_set_name(w_up, "w_up");
+            out = ggml_hc_mix_up(ctx, x, gamma, w_up, out, 1.0f/hc);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_dsv4_hc_pre : public test_dsv4_hc {
     const int64_t n_embd;
     const int64_t n_hc;
@@ -12441,6 +12480,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_dsv4_hc_comb(n_tokens, 20));
     }
 
+    for (int64_t nt : {1, 2, 3, 4, 5, 8}) {
+        test_cases.emplace_back(new test_hc_mix(2048, 256, nt, false));
+        test_cases.emplace_back(new test_hc_mix(2048, 256, nt, true));
+    }
     test_cases.emplace_back(new test_dsv4_hc_pre(1, 4, 1));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17));
     test_cases.emplace_back(new test_dsv4_hc_pre(128, 4, 257));
@@ -15994,6 +16037,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // LoRA at prefill: B is [rank, n_out], so K = rank
     for (int64_t k : {16, 32, 48, 64}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 2048, 512, k, {1, 1}, {1, 1}));
+    }
+
+    // HC_MIX: decode, MTP verify and a few uneven small batches
+    for (int64_t nt : {1, 2, 3, 4, 5, 8}) {
+        test_cases.emplace_back(new test_hc_mix(2048, 256, nt, false));
+        test_cases.emplace_back(new test_hc_mix(2048, 256, nt, true));
     }
 
     // DSV4_HC_PRE: n_tokens 1 is decode, 128 and 512 are prompt batches

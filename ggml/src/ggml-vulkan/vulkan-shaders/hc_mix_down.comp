@@ -1,0 +1,170 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// First half of a hyper-connection mix (GGML_OP_HC_MIX, mode 0) for small batches.
+//
+//   x [n_embd, hc, T] f32, gamma [n_embd*hc] f32, w [hc*n_embd, n_out] q8_0
+//   rinv[s, t]   = 1 / sqrt(mean_i x[i, s, t]^2 + eps)
+//   xn[i, s, t]  = x[i, s, t] * rinv[s, t] * gamma[s*n_embd + i]
+//   v[r, t]      = scale * dot(w[:, r], xn[:, :, t])
+//   dst[r, t]    = r < n_silu ? silu(v) : v            r < n_out
+//   dst[n_out + s, t] = rinv[s, t]                     written by workgroup 0
+//
+// One invocation per q8_0 block of the hc*n_embd row (BLOCK_SIZE blocks), ROWS output rows per
+// workgroup. A block lies in a single stream, so rinv factors out of each block's dot product: the
+// per-stream partial sums are reduced first and scaled by rinv at the end. A subgroup never spans two
+// streams (blocks per stream is a multiple of the subgroup size, checked in supports_op).
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 256;
+layout(constant_id = 1) const uint ROWS = 4;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_embd;
+    uint n_tokens;
+    uint n_out;
+    uint n_silu;
+
+    uint nbx1; uint nbx2;   // x stream and token strides, in floats
+    uint nbw1;              // weight row stride, in 16-bit words
+    uint nbd1;              // dst token stride, in floats
+
+    uint x_offset;
+    uint g_offset;
+    uint w_offset;          // in 16-bit words
+    uint d_offset;
+
+    float eps;
+    float scale;
+};
+
+layout(binding = 0, std430) readonly  buffer X { float    data_x[]; };
+layout(binding = 1, std430) readonly  buffer G { float    data_g[]; };
+layout(binding = 2, std430) readonly  buffer W { uint16_t data_w[]; };
+layout(binding = 3, std430) writeonly buffer D { float    data_d[]; };
+
+const uint TMAX     = 4;  // tokens per pass
+const uint MAX_ROWS = 8;
+const uint MAX_SG   = 8;  // BLOCK_SIZE / smallest subgroup size (32)
+const uint HC       = 4;
+
+shared float sh_ss[MAX_SG * TMAX];
+shared float sh_p[MAX_SG * MAX_ROWS * TMAX];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint bps = n_embd / 32;          // q8_0 blocks per stream
+    const uint s   = tid / bps;            // this invocation's stream
+    const uint i0  = (tid % bps) * 32;     // first element of its block within the stream
+    const uint sg  = gl_SubgroupID;
+    const uint nsg = gl_NumSubgroups;
+    const uint r0  = gl_WorkGroupID.x * ROWS;
+
+    float g[32];
+    [[unroll]] for (uint j = 0; j < 32; ++j) {
+        g[j] = data_g[g_offset + s * n_embd + i0 + j];
+    }
+
+    // this block of each of the workgroup's rows: the q8_0 scale and 16 words of two int8 each
+    float wd[MAX_ROWS];
+    int   wq[MAX_ROWS][16];
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+        const uint row = min(r0 + r, n_out - 1);
+        const uint base = w_offset + row * nbw1 + tid * 17;
+        wd[r] = r0 + r < n_out ? float(uint16BitsToFloat16(data_w[base])) : 0.0f;
+        [[unroll]] for (uint k = 0; k < 16; ++k) {
+            wq[r][k] = int(int16_t(data_w[base + 1 + k]));
+        }
+    }
+
+    for (uint t0 = 0; t0 < n_tokens; t0 += TMAX) {
+        const uint tc = min(TMAX, n_tokens - t0);
+
+        [[unroll]] for (uint t = 0; t < TMAX; ++t) {
+            float ss = 0.0f;
+            float p[MAX_ROWS];
+            [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+                p[r] = 0.0f;
+            }
+            if (t < tc) {
+                const uint xb = x_offset + s * nbx1 + (t0 + t) * nbx2 + i0;
+                float y[32];
+                [[unroll]] for (uint j = 0; j < 32; ++j) {
+                    const float xv = data_x[xb + j];
+                    ss = fma(xv, xv, ss);
+                    y[j] = xv * g[j];
+                }
+                [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+                    float acc = 0.0f;
+                    [[unroll]] for (uint k = 0; k < 16; ++k) {
+                        const int v = wq[r][k];
+                        acc = fma(float((v << 24) >> 24), y[2*k],     acc);
+                        acc = fma(float(v >> 8),          y[2*k + 1], acc);
+                    }
+                    p[r] = acc * wd[r];
+                }
+            }
+
+            const float ss_sg = subgroupAdd(ss);
+            if (subgroupElect()) {
+                sh_ss[sg * TMAX + t] = ss_sg;
+            }
+            [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+                const float p_sg = subgroupAdd(p[r]);
+                if (subgroupElect()) {
+                    sh_p[(sg * MAX_ROWS + r) * TMAX + t] = p_sg;
+                }
+            }
+        }
+
+        barrier();
+
+        if (tid < ROWS * TMAX + HC * TMAX) {
+            const bool is_row = tid < ROWS * TMAX;
+            const uint idx    = is_row ? tid : tid - ROWS * TMAX;
+            const uint t      = idx % TMAX;
+
+            if (t < tc) {
+                float ssum[HC];
+                [[unroll]] for (uint h = 0; h < HC; ++h) {
+                    ssum[h] = 0.0f;
+                }
+                for (uint q = 0; q < nsg; ++q) {
+                    ssum[(q * gl_SubgroupSize) / bps] += sh_ss[q * TMAX + t];
+                }
+                float rinv[HC];
+                [[unroll]] for (uint h = 0; h < HC; ++h) {
+                    rinv[h] = inversesqrt(ssum[h] / float(n_embd) + eps);
+                }
+
+                if (is_row) {
+                    const uint r = idx / TMAX;
+                    if (r0 + r < n_out) {
+                        float acc = 0.0f;
+                        for (uint q = 0; q < nsg; ++q) {
+                            acc += rinv[(q * gl_SubgroupSize) / bps] * sh_p[(q * MAX_ROWS + r) * TMAX + t];
+                        }
+                        float v = scale * acc;
+                        if (r0 + r < n_silu) {
+                            v = v / (1.0f + exp(-v));
+                        }
+                        data_d[d_offset + (t0 + t) * nbd1 + r0 + r] = v;
+                    }
+                } else if (gl_WorkGroupID.x == 0) {
+                    const uint h = idx / TMAX;
+                    data_d[d_offset + (t0 + t) * nbd1 + n_out + h] = rinv[h];
+                }
+            }
+        }
+
+        barrier();
+    }
+}

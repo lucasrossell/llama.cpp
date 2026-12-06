@@ -154,6 +154,12 @@ static const llm_fused_op_probe llm_fused_op_dsv4_hc_post_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_hc_mix_probe = {
+    /*.op               =*/ LLM_FUSED_OP_HC_MIX,
+    /*.name             =*/ "fused hyper-connection mix",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.op               =*/ LLM_FUSED_OP_TOP_K_MASK,
     /*.name             =*/ "fused top-k mask",
@@ -309,6 +315,8 @@ llama_context::llama_context(
     cparams.fused_dsv4_hc_pre  = true;
     cparams.fused_dsv4_hc_comb = true;
     cparams.fused_dsv4_hc_post = true;
+    // LLAMA_HC_MIX=0 keeps qwen4exp's unfused hyper-connection mix (for A/B runs)
+    cparams.fused_hc_mix       = !(getenv("LLAMA_HC_MIX") && atoi(getenv("LLAMA_HC_MIX")) == 0);
     cparams.auto_fhc           = true;
 
     // only the indexer models build this mask, skip the probe for the others
@@ -708,6 +716,7 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         resolve(llm_fused_op_dsv4_hc_pre_probe,  cparams.fused_dsv4_hc_pre);
         resolve(llm_fused_op_dsv4_hc_comb_probe, cparams.fused_dsv4_hc_comb);
         resolve(llm_fused_op_dsv4_hc_post_probe, cparams.fused_dsv4_hc_post);
+        resolve(llm_fused_op_hc_mix_probe,       cparams.fused_hc_mix);
         cparams.auto_fhc = false;
     }
 

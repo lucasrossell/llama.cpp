@@ -9,6 +9,7 @@
 #include "vec.h"
 
 #include <algorithm>
+#include <vector>
 #include <cfloat>
 #include <cmath>
 
@@ -12795,6 +12796,108 @@ void ggml_compute_forward_lightning_indexer(
                 }
                 // apply mask
                 dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
+            }
+        }
+    }
+}
+
+// ggml_compute_forward_hc_mix (reference implementation; the fast path is the Vulkan kernel)
+
+void ggml_compute_forward_hc_mix(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * x = dst->src[0];
+    const ggml_tensor * g = dst->src[1];
+    const ggml_tensor * w = dst->src[2];
+
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && g->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+
+    const int   mode     = ggml_get_op_params_i32(dst, 0);
+    const float eps      = ggml_get_op_params_f32(dst, 1);
+    const float scale    = ggml_get_op_params_f32(dst, 2);
+    const int   n_inject = ggml_get_op_params_i32(dst, 3);
+
+    const int64_t n_embd = x->ne[0];
+    const int64_t hc     = x->ne[1];
+    const int64_t nt     = x->ne[2];
+    const int64_t D      = n_embd*hc;
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const float * gd = (const float *) g->data;
+    const auto * traits = ggml_get_type_traits(w->type);
+
+    auto x_at = [&](int64_t i, int64_t s, int64_t t) {
+        return *(const float *) ((const char *) x->data + i*x->nb[0] + s*x->nb[1] + t*x->nb[2]);
+    };
+    auto row_to_float = [&](int64_t r, float * out, int64_t n) {
+        const char * src = (const char *) w->data + r*w->nb[1];
+        if (w->type == GGML_TYPE_F32) {
+            memcpy(out, src, n*sizeof(float));
+        } else {
+            GGML_ASSERT(traits->to_float);
+            traits->to_float(src, out, n);
+        }
+    };
+
+    std::vector<float> rinv(hc);
+
+    if (mode == 0) {
+        const int64_t n_out = w->ne[1];
+        std::vector<float> xn(D);
+        std::vector<float> wr(D);
+        for (int64_t t = 0; t < nt; ++t) {
+            for (int64_t s = 0; s < hc; ++s) {
+                ggml_float sum = 0.0;
+                for (int64_t i = 0; i < n_embd; ++i) {
+                    const float v = x_at(i, s, t);
+                    sum += (ggml_float) v*v;
+                }
+                rinv[s] = 1.0f/sqrtf((float) (sum/n_embd) + eps);
+                for (int64_t i = 0; i < n_embd; ++i) {
+                    xn[s*n_embd + i] = x_at(i, s, t)*rinv[s]*gd[s*n_embd + i];
+                }
+            }
+            float * dd = (float *) ((char *) dst->data + t*dst->nb[1]);
+            for (int64_t r = ith; r < n_out; r += nth) {
+                row_to_float(r, wr.data(), D);
+                ggml_float acc = 0.0;
+                for (int64_t k = 0; k < D; ++k) {
+                    acc += (ggml_float) wr[k]*xn[k];
+                }
+                float v = scale*(float) acc;
+                if (r < n_out - n_inject) {
+                    v = v/(1.0f + expf(-v));
+                }
+                dd[r] = v;
+            }
+            if (ith == 0) {
+                for (int64_t s = 0; s < hc; ++s) {
+                    dd[n_out + s] = rinv[s];
+                }
+            }
+        }
+    } else {
+        const ggml_tensor * d = dst->src[3];
+        const int64_t n_lo  = w->ne[0];
+        const int64_t n_out = d->ne[0] - hc;
+        std::vector<float> wr(n_lo);
+        for (int64_t t = 0; t < nt; ++t) {
+            const float * dd = (const float *) ((const char *) d->data + t*d->nb[1]);
+            float * od = (float *) ((char *) dst->data + t*dst->nb[1]);
+            for (int64_t e = ith; e < n_embd; e += nth) {
+                ggml_float acc = 0.0;
+                for (int64_t s = 0; s < hc; ++s) {
+                    row_to_float(s*n_embd + e, wr.data(), n_lo);
+                    ggml_float gate = 0.0;
+                    for (int64_t k = 0; k < n_lo; ++k) {
+                        gate += (ggml_float) wr[k]*dd[k];
+                    }
+                    const float xn = x_at(e, s, t)*dd[n_out + s]*gd[s*n_embd + e];
+                    acc += xn/(1.0f + expf(-(float) gate));
+                }
+                od[e] = scale*(float) acc;
             }
         }
     }
