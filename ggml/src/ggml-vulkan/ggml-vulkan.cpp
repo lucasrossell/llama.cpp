@@ -342,6 +342,13 @@ static bool vk_instance_initialized = false;
 
 vk_instance_t vk_instance;
 
+// GGML_VK_GRAPH_REPLAY (see vk_replay_entry): 1 = on, 2 = on + periodic stats
+static int vk_graph_replay_mode = 0;
+// while a graph is being recorded for replay: where ggml_vk_submit appends its command buffers
+static thread_local std::vector<vk::CommandBuffer> * vk_replay_capture = nullptr;
+static thread_local bool vk_replay_capture_ok = true;
+static thread_local VkSemaphore vk_replay_transfer_sem = VK_NULL_HANDLE;
+
 static VkDeviceSize ggml_vk_get_max_buffer_range(const ggml_backend_vk_context * ctx, const vk_buffer &buf, const VkDeviceSize offset) {
     const VkDeviceSize range = std::min(VkDeviceSize{buf->size - offset},
                                         VkDeviceSize{ctx->device->properties.limits.maxStorageBufferRange});
@@ -967,6 +974,27 @@ void ggml_vk_submit(vk_context& ctx, vk::Fence fence) {
         return;
     }
     VK_LOG_DEBUG("ggml_vk_submit(" << ctx << ", " << fence << ")");
+
+    if (vk_replay_capture) {
+        // a replay resubmits command buffers only: host staging copies, extra semaphores or the
+        // transfer queue cannot be reproduced, so a graph that needs them is never replayed
+        if (ctx->p->q->transfer_only || !ctx->in_memcpys.empty() || !ctx->out_memcpys.empty() || !ctx->memsets.empty()) {
+            vk_replay_capture_ok = false;
+        }
+        for (const auto& sequence : ctx->seqs) {
+            for (const auto& submission : sequence) {
+                if (submission.ready || !submission.signal_semaphores.empty()) {
+                    vk_replay_capture_ok = false;
+                }
+                for (const auto& w : submission.wait_semaphores) {
+                    if ((VkSemaphore) w.s != vk_replay_transfer_sem) {
+                        vk_replay_capture_ok = false;
+                    }
+                }
+                vk_replay_capture->push_back(submission.buffer->buf);
+            }
+        }
+    }
 
     std::vector<std::vector<uint64_t>> tl_wait_vals;
     std::vector<std::vector<uint64_t>> tl_signal_vals;
@@ -6289,6 +6317,9 @@ void ggml_vk_instance_init() {
         vk_instance.pfn_vkCmdInsertDebugUtilsLabelEXT = (PFN_vkCmdInsertDebugUtilsLabelEXT) vkGetInstanceProcAddr(vk_instance.instance, "vkCmdInsertDebugUtilsLabelEXT");
     }
 
+    if (const char * r = getenv("GGML_VK_GRAPH_REPLAY")) {
+        vk_graph_replay_mode = atoi(r);
+    }
     vk_perf_logger_enabled = getenv("GGML_VK_PERF_LOGGER") != nullptr;
     vk_perf_logger_concurrent = getenv("GGML_VK_PERF_LOGGER_CONCURRENT") != nullptr;
     vk_enable_sync_logger = getenv("GGML_VK_SYNC_LOGGER") != nullptr;
@@ -6798,7 +6829,10 @@ static vk_command_buffer* ggml_vk_get_or_create_cmd_buffer(vk_device& device, vk
 static vk_submission ggml_vk_begin_submission(vk_device& device, vk_command_pool& p, bool one_time = true) {
     vk_submission s;
     s.buffer = ggml_vk_get_or_create_cmd_buffer(device, p);
-    if (one_time) {
+    if (vk_replay_capture) {
+        // recorded for replay: submitted again later, possibly before the previous run retired
+        s.buffer->buf.begin({ vk::CommandBufferUsageFlagBits::eSimultaneousUse });
+    } else if (one_time) {
         s.buffer->buf.begin({ vk::CommandBufferUsageFlagBits::eOneTimeSubmit });
     } else {
         s.buffer->buf.begin({ vk::CommandBufferUsageFlags{} });
@@ -14970,8 +15004,37 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
     ctx->descriptor_set_idx = 0;
 }
 
+// Frees what a replay entry owns. The caller makes sure the device is idle.
+static void ggml_vk_replay_release(ggml_backend_vk_context * ctx, vk_replay_entry * e) {
+    if (e->pool_init) {
+        e->pool.destroy(ctx->device->device);
+        e->pool_init = false;
+    }
+    for (auto & pool : e->descriptor_pools) {
+        ctx->device->device.destroyDescriptorPool(pool);
+    }
+    e->descriptor_pools.clear();
+    e->descriptor_sets.clear();
+    e->descriptor_set_bindings.clear();
+    e->cmd_bufs.clear();
+    e->recorded = false;
+    e->broken = false;
+}
+
 void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     VK_LOG_DEBUG("ggml_vk_cleanup(" << ctx->name << ")");
+    if (!ctx->replay_entries.empty()) {
+        ctx->device->device.waitIdle();
+        if (vk_graph_replay_mode) {
+            GGML_LOG_INFO("ggml_vulkan: graph replay: %llu replayed, %llu recorded, %llu new, %llu invalidated, %llu skipped\n",
+                (unsigned long long) ctx->replay_hits, (unsigned long long) ctx->replay_records, (unsigned long long) ctx->replay_new,
+                (unsigned long long) ctx->replay_invalidated, (unsigned long long) ctx->replay_skipped);
+        }
+        for (auto & e : ctx->replay_entries) {
+            ggml_vk_replay_release(ctx, e.get());
+        }
+        ctx->replay_entries.clear();
+    }
     if (ctx->keepalive_thread.joinable()) {
         ctx->keepalive_stop.set_value();
         ctx->keepalive_thread.join();
@@ -16409,7 +16472,227 @@ static int32_t find_first_set(uint32_t x) {
     return ret;
 }
 
+static ggml_status ggml_backend_vk_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph);
+
+static inline uint64_t ggml_vk_replay_mix(uint64_t h, uint64_t v) {
+    return h ^ (v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+}
+
+static inline uint64_t ggml_vk_replay_hash_tensor(uint64_t h, const ggml_tensor * t) {
+    h = ggml_vk_replay_mix(h, (uint64_t) (uintptr_t) t->data);
+    h = ggml_vk_replay_mix(h, (uint64_t) (uintptr_t) t->buffer);
+    h = ggml_vk_replay_mix(h, (uint64_t) t->type);
+    for (int i = 0; i < GGML_MAX_DIMS; i++) {
+        h = ggml_vk_replay_mix(h, (uint64_t) t->ne[i]);
+        h = ggml_vk_replay_mix(h, (uint64_t) t->nb[i]);
+    }
+    return h;
+}
+
+// Everything the recorded commands depend on: op order, shapes, strides, the buffers and offsets
+// read and written, op params and flags. Tensor contents are not part of it: they live in buffers.
+static uint64_t ggml_vk_replay_signature(const ggml_cgraph * cgraph) {
+    uint64_t h = (uint64_t) cgraph->n_nodes;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        h = ggml_vk_replay_mix(h, (uint64_t) node->op);
+        h = ggml_vk_replay_mix(h, (uint64_t) node->flags);
+        h = ggml_vk_replay_hash_tensor(h, node);
+        for (int k = 0; k < GGML_MAX_OP_PARAMS / (int) sizeof(int32_t); k++) {
+            h = ggml_vk_replay_mix(h, (uint32_t) node->op_params[k]);
+        }
+        for (int s = 0; s < GGML_MAX_SRC; s++) {
+            if (node->src[s]) {
+                h = ggml_vk_replay_mix(h, (uint64_t) s + 1);
+                h = ggml_vk_replay_hash_tensor(h, node->src[s]);
+            }
+        }
+    }
+    return h;
+}
+
+// Submits a compute context that was opened before the graph (async uploads), so a recorded or
+// replayed graph starts in a command buffer of its own. False if it has host copies to run after
+// the GPU finishes: then the graph takes the normal path.
+static bool ggml_vk_replay_flush_compute_ctx(ggml_backend_vk_context * ctx) {
+    if (ctx->compute_ctx.expired()) {
+        return true;
+    }
+    vk_context compute_ctx = ctx->compute_ctx.lock();
+    if (!compute_ctx->out_memcpys.empty()) {
+        return false;
+    }
+    ggml_vk_ctx_end(compute_ctx);
+    for (auto& cpy : compute_ctx->in_memcpys) {
+        memcpy(cpy.dst, cpy.src, cpy.n);
+    }
+    for (auto& mset : compute_ctx->memsets) {
+        memset(mset.dst, mset.val, mset.n);
+    }
+    compute_ctx->in_memcpys.clear();
+    compute_ctx->memsets.clear();
+    ggml_vk_submit(compute_ctx, {});
+    ctx->compute_ctx.reset();
+    ctx->submit_pending = true;
+    return true;
+}
+
+static void ggml_vk_replay_submit(ggml_backend_vk_context * ctx, vk_replay_entry * e) {
+    vk::PipelineStageFlags stage = ctx->device->compute_queue->stage_flags;
+    uint64_t wait_value = 0;
+    vk::TimelineSemaphoreSubmitInfo tl_info{};
+    vk::SubmitInfo si{};
+    if (ctx->device->async_use_transfer_queue && ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value) {
+        wait_value = ctx->transfer_semaphore.value;
+        tl_info = vk::TimelineSemaphoreSubmitInfo{ 1, &wait_value, 0, nullptr };
+        si.waitSemaphoreCount = 1;
+        si.pWaitSemaphores = &ctx->transfer_semaphore.s;
+        si.pWaitDstStageMask = &stage;
+        si.setPNext(&tl_info);
+        ctx->transfer_semaphore_last_submitted = wait_value;
+    }
+    si.commandBufferCount = (uint32_t) e->cmd_bufs.size();
+    si.pCommandBuffers = e->cmd_bufs.data();
+    ctx->device->compute_queue->handle->submit({ si }, vk::Fence{});
+    ctx->submit_pending = true;
+}
+
+// Finds or creates the entry for this graph. Returns the entry to replay (*replay = true), the
+// entry to record this time, or nullptr for the normal path.
+static vk_replay_entry * ggml_vk_replay_begin(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, bool * replay) {
+    *replay = false;
+    const uint64_t sig = ggml_vk_replay_signature(cgraph);
+    const uint64_t destroy_count = ctx->device->buffer_destroy_count.load(std::memory_order_acquire);
+    ctx->replay_clock++;
+
+    if (vk_graph_replay_mode >= 2 && ctx->replay_clock % 4096 == 0) {
+        GGML_LOG_INFO("ggml_vulkan: graph replay: %llu replayed, %llu recorded, %llu new, %llu invalidated, %llu skipped, %zu entries\n",
+            (unsigned long long) ctx->replay_hits, (unsigned long long) ctx->replay_records, (unsigned long long) ctx->replay_new,
+            (unsigned long long) ctx->replay_invalidated, (unsigned long long) ctx->replay_skipped, ctx->replay_entries.size());
+    }
+
+    vk_replay_entry * e = nullptr;
+    for (auto & up : ctx->replay_entries) {
+        if (up->sig == sig && up->n_nodes == cgraph->n_nodes) {
+            e = up.get();
+            break;
+        }
+    }
+
+    if (!e) {
+        // first sighting: only remember it, so one-off graphs (prompt chunks) are never recorded
+        constexpr size_t max_entries = 32;
+        if (ctx->replay_entries.size() >= max_entries) {
+            auto lru = std::min_element(ctx->replay_entries.begin(), ctx->replay_entries.end(),
+                [](const auto & a, const auto & b) { return a->last_used < b->last_used; });
+            if ((*lru)->pool_init || !(*lru)->descriptor_pools.empty()) {
+                ggml_vk_synchronize(ctx);
+                ctx->device->device.waitIdle();
+            }
+            ggml_vk_replay_release(ctx, lru->get());
+            ctx->replay_entries.erase(lru);
+        }
+        ctx->replay_entries.push_back(std::make_unique<vk_replay_entry>());
+        e = ctx->replay_entries.back().get();
+        e->sig = sig;
+        e->n_nodes = cgraph->n_nodes;
+        e->last_used = ctx->replay_clock;
+        ctx->replay_new++;
+        return nullptr;
+    }
+    e->last_used = ctx->replay_clock;
+
+    if ((e->recorded || e->broken) && e->destroy_count != destroy_count) {
+        // a buffer was destroyed since recording: its handle may now name another buffer
+        ggml_vk_synchronize(ctx);
+        ctx->device->device.waitIdle();
+        ggml_vk_replay_release(ctx, e);
+        ctx->replay_invalidated++;
+    }
+    if (e->broken) {
+        ctx->replay_skipped++;
+        return nullptr;
+    }
+
+    ggml_vk_submit_transfer_ctx(ctx);
+    if (!ggml_vk_replay_flush_compute_ctx(ctx)) {
+        ctx->replay_skipped++;
+        return nullptr;
+    }
+    *replay = e->recorded;
+    return e;
+}
+
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    {
+        ggml_backend_vk_context * rctx = (ggml_backend_vk_context *)backend->context;
+        if (vk_graph_replay_mode && !vk_perf_logger_enabled && !rctx->device->serialize_submissions &&
+            rctx->device->support_async) {
+            bool replay = false;
+            vk_replay_entry * e = ggml_vk_replay_begin(rctx, cgraph, &replay);
+            if (e && replay) {
+                ggml_vk_replay_submit(rctx, e);
+                rctx->replay_hits++;
+                return GGML_STATUS_SUCCESS;
+            }
+            if (e) {
+                // record this run into command buffers and descriptor sets the entry owns
+                if (!e->pool_init) {
+                    e->pool.init(rctx->device, rctx->device->compute_queue.get());
+                    e->pool_init = true;
+                }
+                std::swap(rctx->compute_cmd_pool, e->pool);
+                std::swap(rctx->descriptor_pools, e->descriptor_pools);
+                std::swap(rctx->descriptor_sets, e->descriptor_sets);
+                std::swap(rctx->descriptor_set_bindings, e->descriptor_set_bindings);
+                const uint32_t saved_idx = rctx->descriptor_set_idx;
+                const uint32_t saved_req = rctx->pipeline_descriptor_set_requirements;
+                const uint64_t saved_destroy_count = rctx->descriptor_set_bindings_destroy_count;
+                rctx->descriptor_set_idx = 0;
+                rctx->pipeline_descriptor_set_requirements = 0;
+                e->cmd_bufs.clear();
+                vk_replay_capture = &e->cmd_bufs;
+                vk_replay_capture_ok = true;
+                vk_replay_transfer_sem = (VkSemaphore) rctx->transfer_semaphore.s;
+
+                ggml_status status = GGML_STATUS_FAILED;
+                try {
+                    status = ggml_backend_vk_graph_compute_impl(backend, cgraph);
+                } catch (...) {
+                    vk_replay_capture = nullptr;
+                    throw;
+                }
+                vk_replay_capture = nullptr;
+
+                if (!rctx->compute_ctx.expired()) {
+                    // an unsubmitted tail would be submitted later from outside the capture
+                    vk_replay_capture_ok = false;
+                }
+
+                std::swap(rctx->compute_cmd_pool, e->pool);
+                std::swap(rctx->descriptor_pools, e->descriptor_pools);
+                std::swap(rctx->descriptor_sets, e->descriptor_sets);
+                std::swap(rctx->descriptor_set_bindings, e->descriptor_set_bindings);
+                rctx->descriptor_set_idx = saved_idx;
+                rctx->pipeline_descriptor_set_requirements = saved_req;
+                rctx->descriptor_set_bindings_destroy_count = saved_destroy_count;
+
+                e->destroy_count = rctx->device->buffer_destroy_count.load(std::memory_order_acquire);
+                if (vk_replay_capture_ok && !e->cmd_bufs.empty() && status == GGML_STATUS_SUCCESS) {
+                    e->recorded = true;
+                    rctx->replay_records++;
+                } else {
+                    e->broken = true;
+                    e->cmd_bufs.clear();
+                }
+                return status;
+            }
+        }
+    }
+    return ggml_backend_vk_graph_compute_impl(backend, cgraph);
+}
+
+static ggml_status ggml_backend_vk_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
 

@@ -1341,8 +1341,30 @@ class vk_perf_logger {
     uint32_t print_count {};
 };
 
+// GGML_VK_GRAPH_REPLAY: a graph seen twice with the same signature (ops, shapes, strides, buffers,
+// op params) is recorded once into command buffers and descriptor sets it owns, then resubmitted
+// without re-recording. Any Vulkan buffer destroy invalidates it (buffer handles can be reused).
+struct vk_replay_entry {
+    uint64_t sig = 0;
+    int n_nodes = 0;
+    uint64_t destroy_count = 0;
+    uint64_t last_used = 0;
+    bool recorded = false;
+    bool broken = false;   // recording hit something replay cannot reproduce; never replayed
+    bool pool_init = false;
+    vk_command_pool pool;
+    std::vector<vk::DescriptorPool> descriptor_pools;
+    std::vector<vk::DescriptorSet> descriptor_sets;
+    std::vector<std::vector<vk::DescriptorBufferInfo>> descriptor_set_bindings;
+    std::vector<vk::CommandBuffer> cmd_bufs;   // in submission order
+};
+
 struct ggml_backend_vk_context {
     std::string name;
+
+    std::vector<std::unique_ptr<vk_replay_entry>> replay_entries;
+    uint64_t replay_clock {};
+    uint64_t replay_hits {}, replay_records {}, replay_new {}, replay_invalidated {}, replay_skipped {};
 
     vk_device device;
 
