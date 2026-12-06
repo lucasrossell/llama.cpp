@@ -19271,6 +19271,9 @@ std::string vk_perf_logger::get_node_fusion_name(const ggml_tensor * node, const
             " (" << node->src[0]->ne[0] << "," << node->src[0]->ne[1] << "," << node->src[0]->ne[2] << "," << node->src[0]->ne[3] << ")";
         return name.str();
     }
+    if (node->op == GGML_OP_HC_MIX) {
+        return fusion_str + ggml_op_name(node->op) + (ggml_get_op_params_i32(node, 0) == 0 ? " down" : " up");
+    }
     return fusion_str + ggml_op_name(node->op);
 }
 
